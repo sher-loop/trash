@@ -1,0 +1,398 @@
+command,answer,aliases,help,keyboard,need_reply,scenarios
+/md_core,,,,,false,"// MacroDroid remote: all logic in one command (so the CSV import works without libraries).
+// Other commands call: Bot.runCommand(""/md_core"", { fn: ""..."", ... })
+// RULE: ASCII only, no backslashes (BB's CSV import mangles them). Emoji = cp(), newline = NL.
+
+var o = (typeof options != ""undefined"" && options) ? options : {};
+var NL = String.fromCharCode(10);
+var DEL_AFTER = 60;          // seconds before every message is deleted
+var MAX_TRIES = 5;           // wrong passwords before lock
+var LOCK_MIN = 15;           // lock minutes
+var BASE = ""https://trigger.macrodroid.com/"";
+
+// ---------- bot properties (all webhook config lives here) ----------
+// md_device  : MacroDroid device id, e.g. 0c605a3d-c0c8-4d75-ab0e-xxxxxxxxxxx
+// md_token   : wh_token value
+// md_actions : {list:[{k:""lock"", t:""Lock phone"", p:""lock""}]}   p = webhook name OR full URL
+// admin_pass : admin password
+// md_admins  : {list:[telegramid, ...]}  logged-in admins
+
+function cp(n) {
+  if (n < 65536) return String.fromCharCode(n);
+  n -= 65536;
+  return String.fromCharCode(55296 + Math.floor(n / 1024), 56320 + (n % 1024));
+}
+var I = {
+  lock: cp(0x1F512), ok: cp(0x2705), bad: cp(0x274C), key: cp(0x1F511), gear: cp(0x2699),
+  plus: cp(0x2795), minus: cp(0x2796), door: cp(0x1F6AA), phone: cp(0x1F4F1), back: cp(0x2B05),
+  bolt: cp(0x26A1), warn: cp(0x26A0), link: cp(0x1F517)
+};
+
+function tgChat() { return o.c || (typeof chat != ""undefined"" && chat ? chat.chatid : null); }
+
+function send(text, kb) {
+  var m = { text: text, on_result: ""/md_sent"", on_error: ""/md_noop"", disable_web_page_preview: true };
+  var c = tgChat();
+  if (c) m.chat_id = c;
+  if (kb) m.reply_markup = { inline_keyboard: kb };
+  Api.sendMessage(m);
+}
+
+function delNow(mid) {
+  if (!mid) return;
+  var d = { message_id: mid, on_error: ""/md_noop"" };
+  var c = tgChat();
+  if (c) d.chat_id = c;
+  Api.deleteMessage(d);
+}
+
+function tgid() { return String(user.telegramid); }
+
+function getList(name) {
+  var v = Bot.getProp(name, null);
+  return (v && v.list) ? v.list : [];
+}
+function setList(name, list) { Bot.setProp(name, { list: list }, ""json""); }
+
+function actions() {
+  var l = getList(""md_actions"");
+  if (!l.length) { l = [{ k: ""lock"", t: ""Lock phone"", p: ""lock"" }]; setList(""md_actions"", l); }
+  return l;
+}
+
+function isAdmin() { return getList(""md_admins"").indexOf(tgid()) >= 0; }
+
+function setWait(w) { if (w) User.setProp(""md_wait"", w, ""string""); else User.deleteProp(""md_wait""); }
+
+function mask(s) {
+  s = String(s || """");
+  if (!s) return ""(not set)"";
+  if (s.length <= 8) return s.substr(0, 2) + ""****"";
+  return s.substr(0, 8) + ""****"" + s.substr(s.length - 4);
+}
+
+function buildUrl(a) {
+  var p = String(a.p || """");
+  if (p.indexOf(""http://"") == 0 || p.indexOf(""https://"") == 0) return p;
+  var dev = Bot.getProp(""md_device"", """");
+  var tok = Bot.getProp(""md_token"", """");
+  if (!dev) return null;
+  var u = BASE + dev + ""/"" + p;
+  if (tok) u += (p.indexOf(""?"") >= 0 ? ""&"" : ""?"") + ""wh_token="" + encodeURIComponent(tok);
+  return u;
+}
+
+function makeKey(t) {
+  var s = String(t).toLowerCase(), k = """";
+  for (var i = 0; i < s.length && k.length < 20; i++) {
+    var ch = s.charAt(i);
+    if ((ch >= ""a"" && ch <= ""z"") || (ch >= ""0"" && ch <= ""9"")) k += ch;
+    else if (k && k.charAt(k.length - 1) != ""_"") k += ""_"";
+  }
+  k = k.replace(/_+$/, """") || ""a"";
+  var l = actions(), base = k, n = 2;
+  while (find(l, k)) { k = base + n; n++; }
+  return k;
+}
+
+function find(l, k) {
+  for (var i = 0; i < l.length; i++) if (l[i].k == k) return l[i];
+  return null;
+}
+
+function needAdmin() {
+  if (isAdmin()) return true;
+  send(I.lock + "" Admin login needed. Send /start"");
+  return false;
+}
+
+// ---------- screens ----------
+function menu() {
+  var l = actions(), kb = [], row = [];
+  for (var i = 0; i < l.length; i++) {
+    row.push({ text: l[i].t, callback_data: ""/md_run "" + l[i].k });
+    if (row.length == 2) { kb.push(row); row = []; }
+  }
+  if (row.length) kb.push(row);
+  kb.push([{ text: I.plus + "" Add"", callback_data: ""/add"" },
+           { text: I.minus + "" Remove"", callback_data: ""/remove"" },
+           { text: I.gear + "" Settings"", callback_data: ""/settings"" }]);
+  kb.push([{ text: I.door + "" Logout"", callback_data: ""/logout"" }]);
+  var dev = Bot.getProp(""md_device"", """");
+  send(I.phone + "" MacroDroid remote"" + NL +
+       ""Device: "" + mask(dev) + NL +
+       (dev ? ""Tap a button to run it."" : I.warn + "" Device id not set: open Settings."") + NL +
+       ""(Messages delete themselves after "" + DEL_AFTER + "" s.)"", kb);
+}
+
+function settings() {
+  if (!needAdmin()) return;
+  send(I.gear + "" Settings (saved in Bot properties)"" + NL + NL +
+       ""Device id (md_device): "" + mask(Bot.getProp(""md_device"", """")) + NL +
+       ""Token (md_token): "" + mask(Bot.getProp(""md_token"", """")) + NL +
+       ""Buttons (md_actions): "" + actions().length + NL + NL +
+       ""Webhook format:"" + NL + BASE + ""<device>/<name>?wh_token=<token>"" + NL + NL +
+       ""Typed commands:"" + NL +
+       ""/setid <device id>"" + NL + ""/settoken <token>"" + NL +
+       ""/add Label | name-or-full-URL"" + NL + ""/list   /passwd"",
+    [[{ text: I.phone + "" Set device id"", callback_data: ""/setid"" },
+      { text: I.key + "" Set token"", callback_data: ""/settoken"" }],
+     [{ text: I.link + "" Show URLs"", callback_data: ""/list"" },
+      { text: I.key + "" Change password"", callback_data: ""/passwd"" }],
+     [{ text: I.back + "" Menu"", callback_data: ""/menu"" }]]);
+}
+
+// ---------- login ----------
+function start() {
+  setWait(null);
+  if (isAdmin()) return menu();
+  var lock = User.getProp(""md_lock"", null);
+  if (lock && lock.until && Date.now() < lock.until) {
+    return send(I.lock + "" Too many wrong passwords. Try again in "" +
+                Math.ceil((lock.until - Date.now()) / 60000) + "" min."");
+  }
+  if (!Bot.getProp(""admin_pass"", """")) {
+    setWait(""newpass"");
+    return send(I.key + "" First setup: no admin password yet."" + NL +
+                ""Send a new admin password (min 6 chars). It is deleted from the chat at once."");
+  }
+  setWait(""pass"");
+  send(I.key + "" Admin login"" + NL + ""Send the admin password:"",
+       [[{ text: ""Cancel"", callback_data: ""/md_cancel"" }]]);
+}
+
+function login(text) {
+  var lock = User.getProp(""md_lock"", null) || { n: 0, until: 0 };
+  if (String(text) === String(Bot.getProp(""admin_pass"", """"))) {
+    var l = getList(""md_admins"");
+    if (l.indexOf(tgid()) < 0) { l.push(tgid()); setList(""md_admins"", l); }
+    User.deleteProp(""md_lock"");
+    setWait(null);
+    send(I.ok + "" Logged in."");
+    return menu();
+  }
+  lock.n = (lock.n || 0) + 1;
+  if (lock.n >= MAX_TRIES) { lock.until = Date.now() + LOCK_MIN * 60000; lock.n = 0; setWait(null); }
+  User.setProp(""md_lock"", lock, ""json"");
+  if (lock.until && Date.now() < lock.until) return send(I.bad + "" Wrong password. Locked for "" + LOCK_MIN + "" min."");
+  send(I.bad + "" Wrong password ("" + lock.n + ""/"" + MAX_TRIES + ""). Send it again:"",
+       [[{ text: ""Cancel"", callback_data: ""/md_cancel"" }]]);
+}
+
+function logout() {
+  var l = getList(""md_admins""), i = l.indexOf(tgid());
+  if (i >= 0) { l.splice(i, 1); setList(""md_admins"", l); }
+  setWait(null);
+  send(I.door + "" Logged out. Send /start to log in again."");
+}
+
+// ---------- run a webhook ----------
+function run(k) {
+  if (!needAdmin()) return;
+  k = String(k || """").trim();
+  var a = find(actions(), k);
+  if (!a) return send(I.bad + "" Unknown button: "" + k, [[{ text: I.back + "" Menu"", callback_data: ""/menu"" }]]);
+  var url = buildUrl(a);
+  if (!url) return send(I.warn + "" Device id not set. Send /setid <device id>"",
+                        [[{ text: I.gear + "" Settings"", callback_data: ""/settings"" }]]);
+  User.setProp(""md_last"", { t: a.t, k: a.k }, ""json"");
+  HTTP.get({ url: url, success: ""/md_ok"", error: ""/md_err"" });
+}
+
+function httpDone(ok) {
+  var last = User.getProp(""md_last"", null) || { t: ""?"" };
+  var st = o.status ? Number(o.status) : 0;
+  var good = ok && st >= 200 && st < 300;
+  send((good ? I.ok + "" Sent: "" : I.bad + "" Failed: "") + last.t +
+       (st ? "" (HTTP "" + st + "")"" : """") +
+       (!good && o.body ? NL + String(o.body).substr(0, 200) : """"),
+       [[{ text: I.bolt + "" Again"", callback_data: ""/md_run "" + (last.k || """") },
+         { text: I.back + "" Menu"", callback_data: ""/menu"" }]]);
+}
+
+// ---------- manage buttons ----------
+function add(arg) {
+  if (!needAdmin()) return;
+  arg = String(arg || """").trim();
+  if (!arg) {
+    setWait(""add"");
+    return send(I.plus + "" New button. Send:"" + NL + ""Label | webhook-name"" + NL + NL +
+                ""Examples:"" + NL + ""Lock phone | lock"" + NL + ""Torch on | torch_on"" + NL +
+                ""Ring | https://trigger.macrodroid.com/<id>/ring?wh_token=..."" + NL + NL +
+                ""The name is the part after the device id in the MacroDroid webhook URL."",
+                [[{ text: ""Cancel"", callback_data: ""/md_cancel"" }]]);
+  }
+  var bar = arg.indexOf(""|"");
+  if (bar < 0) return send(I.bad + "" Use: Label | webhook-name"");
+  var t = arg.substr(0, bar).trim(), p = arg.substr(bar + 1).trim();
+  if (!t || !p) return send(I.bad + "" Label and webhook name are both needed."");
+  if (p.charAt(0) == ""/"") p = p.substr(1);
+  var l = actions(), k = makeKey(p.indexOf(""http"") == 0 ? t : p);
+  l.push({ k: k, t: t.substr(0, 40), p: p });
+  setList(""md_actions"", l);
+  setWait(null);
+  send(I.ok + "" Added: "" + t + NL + (buildUrl({ p: p }) || ""(set the device id to use it)""));
+  menu();
+}
+
+function removeList() {
+  if (!needAdmin()) return;
+  var l = actions(), kb = [];
+  for (var i = 0; i < l.length; i++) kb.push([{ text: I.bad + "" "" + l[i].t, callback_data: ""/md_rm "" + l[i].k }]);
+  kb.push([{ text: I.back + "" Menu"", callback_data: ""/menu"" }]);
+  send(""Tap a button to remove it:"", kb);
+}
+
+function removeKey(k) {
+  if (!needAdmin()) return;
+  k = String(k || """").trim();
+  var l = actions(), out = [], gone = null;
+  for (var i = 0; i < l.length; i++) { if (l[i].k == k) gone = l[i]; else out.push(l[i]); }
+  if (!gone) return send(I.bad + "" Not found: "" + k);
+  setList(""md_actions"", out.length ? out : [{ k: ""lock"", t: ""Lock phone"", p: ""lock"" }]);
+  send(I.ok + "" Removed: "" + gone.t);
+  menu();
+}
+
+function list() {
+  if (!needAdmin()) return;
+  var l = actions(), s = I.link + "" Buttons and URLs:"" + NL;
+  for (var i = 0; i < l.length; i++) s += NL + l[i].t + "" ["" + l[i].k + ""]"" + NL + (buildUrl(l[i]) || ""(device id not set)"") + NL;
+  send(s, [[{ text: I.back + "" Menu"", callback_data: ""/menu"" }]]);
+}
+
+function setProp(name, arg, label) {
+  if (!needAdmin()) return;
+  arg = String(arg || """").trim();
+  if (!arg) {
+    setWait(name);
+    return send(""Send the new "" + label + "":"", [[{ text: ""Cancel"", callback_data: ""/md_cancel"" }]]);
+  }
+  if (name == ""md_device"" && arg.indexOf(""trigger.macrodroid.com/"") >= 0) {
+    // full URL pasted: take the id between the host and the next ""/""
+    var rest = arg.split(""trigger.macrodroid.com/"")[1];
+    var q = rest.indexOf(""wh_token="");
+    if (q >= 0 && !Bot.getProp(""md_token"", """")) Bot.setProp(""md_token"", rest.substr(q + 9).split(""&"")[0], ""string"");
+    arg = rest.split(""/"")[0].split(""?"")[0];
+  }
+  Bot.setProp(name, arg, ""string"");
+  setWait(null);
+  send(I.ok + "" "" + label + "" saved: "" + mask(arg));
+  settings();
+}
+
+function newPass(text, first) {
+  text = String(text || """");
+  if (text.length < 6) return send(I.bad + "" Min 6 characters. Send again:"");
+  Bot.setProp(""admin_pass"", text, ""string"");
+  setWait(null);
+  if (first) {
+    setList(""md_admins"", [tgid()]);
+    send(I.ok + "" Admin password set. You are the admin."");
+    return menu();
+  }
+  // password changed: log everyone else out
+  setList(""md_admins"", [tgid()]);
+  send(I.ok + "" Password changed. Other admins were logged out."");
+}
+
+// ---------- free-text input (from the * command) ----------
+function input() {
+  var w = User.getProp(""md_wait"", """");
+  var text = String(o.text || """");
+  if (w == ""pass"" || w == ""newpass"" || w == ""chpass"") delNow(o.mid);   // secrets leave the chat at once
+  if (w == ""pass"") return login(text);
+  if (w == ""newpass"") {
+    if (Bot.getProp(""admin_pass"", """")) { setWait(null); return start(); }
+    return newPass(text, true);
+  }
+  if (w == ""chpass"") { if (!needAdmin()) return; return newPass(text, false); }
+  if (w == ""add"") return add(text);
+  if (w == ""md_device"") return setProp(""md_device"", text, ""device id"");
+  if (w == ""md_token"") return setProp(""md_token"", text, ""token"");
+  if (isAdmin()) return menu();
+  send(""Send /start"");
+}
+
+function passwd() {
+  if (!needAdmin()) return;
+  setWait(""chpass"");
+  send(I.key + "" Send the new admin password (min 6 chars):"", [[{ text: ""Cancel"", callback_data: ""/md_cancel"" }]]);
+}
+
+function cancel() {
+  setWait(null);
+  if (isAdmin()) return menu();
+  send(""Cancelled. Send /start"");
+}
+
+// ---------- dispatch ----------
+var fn = o.fn;
+if (fn == ""start"") start();
+else if (fn == ""menu"") { if (needAdmin()) menu(); }
+else if (fn == ""input"") input();
+else if (fn == ""run"") run(o.arg);
+else if (fn == ""ok"") httpDone(true);
+else if (fn == ""err"") httpDone(false);
+else if (fn == ""add"") add(o.arg);
+else if (fn == ""remove"") removeList();
+else if (fn == ""rm"") removeKey(o.arg);
+else if (fn == ""list"") list();
+else if (fn == ""settings"") settings();
+else if (fn == ""setid"") setProp(""md_device"", o.arg, ""device id"");
+else if (fn == ""settoken"") setProp(""md_token"", o.arg, ""token"");
+else if (fn == ""passwd"") passwd();
+else if (fn == ""logout"") logout();
+else if (fn == ""cancel"") cancel();"
+/add,,,Add a button: /add Label | webhook-name,,false,"Bot.runCommand(""/md_core"", { fn: ""add"", arg: (typeof params != ""undefined"" ? params : """") });"
+/list,,,Show all buttons and their webhook URLs,,false,"Bot.runCommand(""/md_core"", { fn: ""list"" });"
+/logout,,,Log out of admin,,false,"Bot.runCommand(""/md_core"", { fn: ""logout"" });"
+/menu,,,Show the button menu,,false,"Bot.runCommand(""/md_core"", { fn: ""menu"" });"
+/passwd,,,Change the admin password,,false,"Bot.runCommand(""/md_core"", { fn: ""passwd"" });"
+/remove,,/del,Remove a button,,false,"Bot.runCommand(""/md_core"", { fn: ""remove"" });"
+/setid,,,Set the MacroDroid device id: /setid <id>,,false,"Bot.runCommand(""/md_core"", { fn: ""setid"", arg: (typeof params != ""undefined"" ? params : """") });"
+/settings,,,"Device id, token, password",,false,"Bot.runCommand(""/md_core"", { fn: ""settings"" });"
+/settoken,,,Set the webhook token: /settoken <token>,,false,"Bot.runCommand(""/md_core"", { fn: ""settoken"", arg: (typeof params != ""undefined"" ? params : """") });"
+/start,,/login,"Admin login, then the button menu",,false,"Bot.runCommand(""/md_core"", { fn: ""start"" });"
+!,,,,,false,"// Custom error message (BB runs this when a command fails). Also deleted after 60 s.
+Api.sendMessage({
+  text: ""Something went wrong on the bot side. Check the BB error log."",
+  reply_markup: { inline_keyboard: [[{ text: ""Menu"", callback_data: ""/menu"" }]] },
+  on_result: ""/md_sent"" });"
+@,,,,,false,"// Runs before every command.
+// 1) inline button tap: stop its spinner
+// 2) a message the user typed: delete it after 60 s
+var mdCmd = (typeof command != ""undefined"" && command && command.name) ? String(command.name) : """";
+var mdSys = [""/md_sent"", ""/md_del"", ""/md_noop"", ""/md_ok"", ""/md_err"", ""/md_core""];
+if (mdSys.indexOf(mdCmd) < 0 && typeof request != ""undefined"" && request) {
+  if (request.data && request.id) {
+    try { Api.answerCallbackQuery({ callback_query_id: request.id }); } catch (e) {}
+  } else if (request.message_id) {
+    Bot.run({ command: ""/md_del"", run_after: 60,
+              options: { m: request.message_id, c: request.chat ? request.chat.id : null } });
+  }
+}"
+/md_cancel,,,,,false,"Bot.runCommand(""/md_core"", { fn: ""cancel"" });"
+/md_del,,,,,false,"// delete one message (scheduled by ""@"" and /md_sent)
+if (typeof options != ""undefined"" && options && options.m) {
+  var mdD = { message_id: options.m, on_error: ""/md_noop"" };
+  if (options.c) mdD.chat_id = options.c;
+  Api.deleteMessage(mdD);
+}"
+/md_err,,,,,false,"// HTTP transport error callback
+Bot.runCommand(""/md_core"", { fn: ""err"", status: (typeof http_status != ""undefined"" ? http_status : 0), body: (typeof content != ""undefined"" ? content : ""network error"") });"
+/md_noop,,,,,false,// ignore (e.g. message already deleted)
+/md_ok,,,,,false,"// HTTP success callback (completed response; may still be an error status)
+Bot.runCommand(""/md_core"", { fn: ""ok"", status: http_status, body: content });"
+/md_rm,,,,,false,"// remove tap: /md_rm <key>
+Bot.runCommand(""/md_core"", { fn: ""rm"", arg: (typeof params != ""undefined"" ? params : """") });"
+/md_run,,,,,false,"// button tap: /md_run <key>
+Bot.runCommand(""/md_core"", { fn: ""run"", arg: (typeof params != ""undefined"" ? params : """") });"
+/md_sent,,,,,false,"// on_result of every bot message: delete it after 60 s
+var mdR = typeof options != ""undefined"" && options ? options.result : null;
+if (mdR && mdR.message_id) {
+  Bot.run({ command: ""/md_del"", run_after: 60,
+            options: { m: mdR.message_id, c: mdR.chat ? mdR.chat.id : null } });
+}"
+*,,,,,false,"// Any text that is not a command: password, new button, device id, token
+Bot.runCommand(""/md_core"", { fn: ""input"", text: (typeof message != ""undefined"" ? message : """"), mid: (request ? request.message_id : null) });"
